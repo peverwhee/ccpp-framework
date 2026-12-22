@@ -28,6 +28,7 @@ import filecmp
 import glob
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -49,6 +50,7 @@ from metadata.parse_tools import (
     read_xml_file,
     find_schema_version,
     expand_nested_suites,
+    expand_sdf,
     write_xml_file,
 )
 from metadata.parse_tools.xml_tools import validate_xml_file
@@ -600,16 +602,29 @@ class TestParseSuiteXmlErrors(unittest.TestCase):
         self.assertIn('Version attribute required', str(cm.exception))
 
     def test_infinite_group_recursion_detected(self):
-        """Circular nested-suite references at group level are caught."""
+        """Circular nested-suite references at group level are caught,
+        and the error names the chain of files."""
         with self.assertRaises(CCPPError) as cm:
             self._parse('suite_recurse_top1.xml')
-        self.assertIn('iterations', str(cm.exception))
+        msg = str(cm.exception)
+        self.assertIn('Circular nested suite reference', msg)
+        self.assertIn(' -> '.join([_sample('suite_recurse_top1.xml'),
+                                   _sample('suite_recurse_level2.xml'),
+                                   _sample('suite_recurse_level3.xml'),
+                                   _sample('suite_recurse_level2.xml')]),
+                      msg)
 
     def test_infinite_suite_recursion_detected(self):
         """Circular nested-suite references at suite level are caught."""
         with self.assertRaises(CCPPError) as cm:
             self._parse('suite_recurse_top2.xml')
-        self.assertIn('iterations', str(cm.exception))
+        self.assertIn('Circular nested suite reference', str(cm.exception))
+
+    def test_missing_file_attribute_raises(self):
+        """A <nested_suite> without a file= attribute is a clear error."""
+        with self.assertRaises(CCPPError) as cm:
+            self._parse('suite_missing_file.xml')
+        self.assertIn("missing the 'file' attribute", str(cm.exception))
 
     def test_missing_nested_group_raises(self):
         """Referencing a group that doesn't exist in the target suite raises."""
@@ -724,6 +739,177 @@ class TestSchemaValidation(unittest.TestCase):
             validate_xml_file(expanded_path, version, self._log,
                               schema_path=_SCHEMA_DIR)
         self.assertIn('group1', str(cm.exception))
+
+
+########################################################################
+# Nested-SDF lookup, expand_sdf, and search path
+########################################################################
+
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write('<?xml version="1.0" encoding="UTF-8"?>\n' + text + '\n')
+    return path
+
+
+def _leaf_sdf(name, group, schemes):
+    body = ''.join(f'<scheme>{s}</scheme>' for s in schemes)
+    return (f'<suite name="{name}" version="2.0">'
+            f'<group name="{group}">{body}</group></suite>')
+
+
+class TestNestedSdfLookup(unittest.TestCase):
+    """Where nested SDFs are looked for, and what :func:`expand_sdf`
+    reports.  Each test builds its own directory layout."""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp()
+        self._out = os.path.join(self._tmp, 'out')
+        self._log = _make_logger()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _path(self, *parts):
+        return os.path.join(self._tmp, *parts)
+
+    def _make_chain(self):
+        """top.xml -> sub/mid.xml -> (relative to sub/) leaf.xml."""
+        top = _write(self._path('top.xml'),
+                     '<suite name="top" version="2.0">'
+                     '<nested_suite name="mid" file="sub/mid.xml"/></suite>')
+        mid = _write(self._path('sub', 'mid.xml'),
+                     '<suite name="mid" version="2.0"><group name="phys">'
+                     '<nested_suite name="leaf" group="phys" file="leaf.xml"/>'
+                     '</group></suite>')
+        leaf = _write(self._path('sub', 'leaf.xml'),
+                      _leaf_sdf('leaf', 'phys', ['a', 'b']))
+        return top, mid, leaf
+
+    def test_relative_to_containing_sdf(self):
+        """A nested SDF's own relative references resolve next to it,
+        not next to the top-level SDF."""
+        top, mid, leaf = self._make_chain()
+        root, nested = expand_sdf(top, logger=self._log)
+        self.assertEqual([s.text for s in root.iter('scheme')], ['a', 'b'])
+        self.assertEqual(nested, [mid, leaf])
+        self.assertEqual(list(root.iter('nested_suite')), [])
+
+    def test_parse_suite_xml_expands_chain(self):
+        """parse_suite_xml (capgen's own expansion) resolves a nested
+        SDF's references next to that SDF."""
+        top, _, _ = self._make_chain()
+        suite = parse_suite_xml(top, self._out, logger=self._log,
+                                schema_path=_SCHEMA_DIR,
+                                skip_validation=True)
+        self.assertEqual(suite.get_group('phys').scheme_names(), ['a', 'b'])
+
+    def test_search_path_overrides(self):
+        """A file in a search-path directory wins over the one next to the
+        referencing SDF, at any depth."""
+        top, mid, _ = self._make_chain()
+        override = _write(self._path('mods', 'leaf.xml'),
+                          _leaf_sdf('leaf', 'phys', ['c']))
+        root, nested = expand_sdf(top, search_path=[self._path('mods')],
+                                  logger=self._log)
+        self.assertEqual([s.text for s in root.iter('scheme')], ['c'])
+        self.assertEqual(nested, [mid, override])
+
+    def test_search_path_finds_file_elsewhere(self):
+        """A nested SDF that is in neither SDF's directory is found through
+        the search path (and is an error without it)."""
+        top = _write(self._path('mods', 'top.xml'),
+                     '<suite name="top" version="2.0">'
+                     '<nested_suite name="leaf" file="leaf.xml"/></suite>')
+        leaf = _write(self._path('suites', 'leaf.xml'),
+                      _leaf_sdf('leaf', 'phys', ['a']))
+        with self.assertRaises(CCPPError) as cm:
+            expand_sdf(top, logger=self._log)
+        self.assertIn("Cannot find nested SDF 'leaf.xml'", str(cm.exception))
+        self.assertIn(top, str(cm.exception))
+        _, nested = expand_sdf(top, search_path=[self._path('suites')],
+                               logger=self._log)
+        self.assertEqual(nested, [leaf])
+
+    def test_legacy_top_dir_fallback(self):
+        """A file found only next to the top-level SDF (the old rule) is
+        still found from a nested SDF in another directory."""
+        top = _write(self._path('top.xml'),
+                     '<suite name="top" version="2.0">'
+                     '<nested_suite name="mid" file="sub/mid.xml"/></suite>')
+        _write(self._path('sub', 'mid.xml'),
+               '<suite name="mid" version="2.0">'
+               '<nested_suite name="leaf" file="leaf.xml"/></suite>')
+        leaf = _write(self._path('leaf.xml'), _leaf_sdf('leaf', 'phys', ['a']))
+        _, nested = expand_sdf(top, logger=self._log)
+        self.assertEqual(nested[-1], leaf)
+
+    def test_warns_when_resolution_differs_from_old_rule(self):
+        """If both the containing directory and the top-level directory
+        hold the file, the containing one wins and a warning says so."""
+        top, _, leaf = self._make_chain()
+        _write(self._path('leaf.xml'), _leaf_sdf('leaf', 'phys', ['old']))
+        log = logging.getLogger('test_nested_sdf_warning')
+        with self.assertLogs(log, level='WARNING') as logs:
+            root, _ = expand_sdf(top, logger=log)
+        self.assertEqual([s.text for s in root.iter('scheme')], ['a', 'b'])
+        self.assertIn(leaf, '\n'.join(logs.output))
+
+    def test_one_group_at_suite_level_keeps_all_schemes(self):
+        """Importing one multi-scheme group at the suite level yields one
+        group, not one group per scheme."""
+        top = _write(self._path('top.xml'),
+                     '<suite name="top" version="2.0">'
+                     '<nested_suite name="leaf" group="phys" file="leaf.xml"/>'
+                     '</suite>')
+        _write(self._path('leaf.xml'), _leaf_sdf('leaf', 'phys', ['a', 'b']))
+        suite = parse_suite_xml(top, self._out, logger=self._log,
+                                schema_path=_SCHEMA_DIR,
+                                skip_validation=True)
+        self.assertEqual(suite.group_names(), ['phys'])
+        self.assertEqual(suite.get_group('phys').scheme_names(), ['a', 'b'])
+
+    def test_depth_limit(self):
+        """Chains deeper than the limit are rejected."""
+        top, _, _ = self._make_chain()
+        with self.assertRaises(CCPPError) as cm:
+            expand_sdf(top, logger=self._log, max_depth=1)
+        self.assertIn('deeper than 1 levels', str(cm.exception))
+
+    def test_v1_sdf_not_expanded(self):
+        """Schema v1 SDFs are returned as is, with no nested files."""
+        root, nested = expand_sdf(_sample('suite_good_v1_test01.xml'),
+                                  logger=self._log)
+        self.assertEqual(nested, [])
+        self.assertEqual(root.tag, 'suite')
+
+    def test_expand_nested_suites_no_logger(self):
+        """The legacy entry point works without a logger."""
+        top, _, _ = self._make_chain()
+        _, root = read_xml_file(top)
+        expand_nested_suites(root, self._tmp)
+        self.assertEqual([s.text for s in root.iter('scheme')], ['a', 'b'])
+
+    def test_host_expanded_sdf_passed_to_capgen(self):
+        """The override pattern: the host expands with a search path,
+        writes the result, and parse_suite_xml (capgen's parser) reads it
+        with the override in place and nothing left to expand.  The
+        written file is schema-validated when xmllint is available."""
+        top, mid, _ = self._make_chain()
+        override = _write(self._path('mods', 'leaf.xml'),
+                          _leaf_sdf('leaf', 'phys', ['c']))
+        root, nested = expand_sdf(top, search_path=[self._path('mods')],
+                                  logger=self._log)
+        self.assertEqual(nested, [mid, override])
+        flat = self._path('bld', 'top.xml')
+        os.makedirs(os.path.dirname(flat))
+        write_xml_file(root, flat, self._log)
+        suite = parse_suite_xml(flat, self._out, logger=self._log,
+                                schema_path=_SCHEMA_DIR,
+                                skip_validation=not shutil.which('xmllint'))
+        self.assertEqual(suite.name, 'top')
+        self.assertEqual(suite.get_group('phys').scheme_names(), ['c'])
 
 
 ########################################################################

@@ -34,6 +34,8 @@ from .xml_tools import (
     read_xml_file,
     find_schema_version,
     expand_nested_suites,
+    expand_sdf,
+    resolve_nested_sdf,
     write_xml_file,
 )
 from .io_helpers import (

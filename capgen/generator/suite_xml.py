@@ -6,7 +6,8 @@ A Suite Definition File is an XML document that describes which physics
 schemes to run, in which order, and how to group them.  This module:
 
 1. Reads and schema-validates the SDF (v1.0 or v2.0).
-2. For v2.0 SDFs: expands ``<nested_suite>`` references recursively.
+2. For v2.0 SDFs: expands ``<nested_suite>`` references recursively
+   (see :func:`metadata.parse_tools.xml_tools.expand_sdf`).
 3. Writes the expanded XML to ``<output_root>/ccpp_<suite_name>_expanded.xml``.
 4. Builds an in-memory :class:`Suite` object that the code generator uses.
 
@@ -71,7 +72,7 @@ from metadata.parse_tools import (
     CCPPError,
     read_xml_file,
     find_schema_version,
-    expand_nested_suites,
+    expand_sdf,
     write_xml_file,
 )
 from metadata.parse_tools.xml_tools import validate_xml_file
@@ -399,7 +400,7 @@ def _build_suite(root: ET.Element, source_file: str,
                  version: List[int], logger: logging.Logger) -> Suite:
     """Build a :class:`Suite` from an *expanded* XML root element.
 
-    This function must be called after :func:`expand_nested_suites` has
+    This function must be called after :func:`expand_sdf` has
     already resolved all ``<nested_suite>`` references.
 
     Parameters
@@ -586,9 +587,10 @@ def parse_suite_xml(
         validate_xml_file(suite_file, version, log, schema_path=sdir)
 
     # ---- expand nested suites (v2 only) -----------------------------------
+    # expand_sdf re-reads the file so capgen expands exactly as a host
+    # calling it would (with no search path).
     if version[0] >= 2:
-        suite_dir = os.path.dirname(os.path.abspath(suite_file))
-        expand_nested_suites(root, suite_dir, logger=log)
+        root, _ = expand_sdf(suite_file, logger=log)
 
     # ---- build in-memory Suite object -------------------------------------
     suite = _build_suite(root, suite_file, version, log)

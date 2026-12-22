@@ -66,7 +66,7 @@
 | `parse_log.py` | Shared logging utilities for parse processes. |
 | `io_helpers.py` | File-write helpers with write-if-changed (no-op-if-unchanged) semantics. |
 | `fortran_conditional.py` | Builds Fortran conditional expressions (in local names) for active/optional-argument handling. |
-| `xml_tools.py` | XML helpers — entity expansion and pretty-printed writing (SDF / datatable). |
+| `xml_tools.py` | XML helpers: reading, schema validation (`xmllint`), `<nested_suite>` expansion (`expand_sdf`, also the host-facing entry point), and pretty-printed writing (SDF / datatable). |
 
 ## `capgen/schema/` & `capgen/src/` — schema + shipped runtime Fortran
 

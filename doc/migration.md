@@ -431,8 +431,37 @@ favour of `vertical_layer_dimension` and the flag becomes unnecessary.
 ### 2.1 Schema v2.0 with nested-suite expansion
 
 Capgen parses v2.0 SDFs and expands `<nested_suite>` references
-recursively at parse time.  See `doc/redesign_prompt.md` §3 and the
-`suite_v2_0.xsd` schema.
+recursively at parse time, using
+`metadata.parse_tools.expand_sdf` (`capgen/metadata/parse_tools/xml_tools.py`).
+The schema is `capgen/schema/suite_v2_0.xsd`.  Expansion stops with an
+error if a nested SDF can't be found (naming the referencing SDF and the
+directories searched), a reference is circular, or nesting is deeper than
+10 levels (both naming the chain of files).
+
+A relative `file=` path is looked for, in order, in:
+
+1. the directory of the SDF that contains the `<nested_suite>`;
+2. the directory of the top-level SDF (the only place searched before;
+   a warning is logged if (1) and (2) both hold a file of that name).
+
+**Overriding nested SDFs (e.g. SourceMods).**  Capgen has no search-path
+option.  A host that needs one, or that needs the expanded suite before
+running capgen (to find the schemes it calls, or to decide whether capgen
+must re-run), expands the SDF itself and passes capgen the result:
+
+```python
+from metadata.parse_tools import expand_sdf, write_xml_file
+
+root, nested_files = expand_sdf(sdf_path, search_path=[source_mods_dir])
+write_xml_file(root, expanded_path)   # pass expanded_path to capgen
+```
+
+Directories in `search_path` are searched before (1) and (2).
+`nested_files` lists the nested SDFs used, overrides included, for the
+host's build cache.  Capgen schema-validates the expanded file and finds
+nothing left to expand, so its messages and `ccpp_<suite>_expanded.xml`
+name `expanded_path` rather than the original SDF.  Hosts that don't need
+overrides pass their SDF to capgen unchanged.
 
 ### 2.2 `<subcycle>` with CCPP standard-name loop bound
 
